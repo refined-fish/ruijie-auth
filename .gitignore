@@ -1,0 +1,25 @@
+# The HAR contains reusable authentication material and network identifiers.
+*.har
+
+# Credentials and local runtime state.
+config.json
+*.credentials.json
+ruijie-auth-state.json
+*.state.json
+
+# Local build and validation artifacts.
+dist/
+.tmp/
+/output/
+/ruijie-auth
+/ruijie-auth-*
+*.exe
+*.test
+
+# Coverage, profiling, and logs.
+coverage.out
+coverage.*
+*.coverprofile
+*.prof
+*.pprof
+*.log

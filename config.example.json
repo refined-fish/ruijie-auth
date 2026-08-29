@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "username": "your-account",
+  "password": "your-password",
+  "password_mode": "auto",
+  "service": "示例接入服务",
+  "mode": "guard",
+  "refresh_at": [],
+  "probe_interval": "60s",
+  "failure_threshold": 3,
+  "request_timeout": "8s",
+  "retry_initial": "5s",
+  "retry_max": "5m",
+  "refresh_delay": "3s",
+  "state_file": "ruijie-auth-state.json",
+  "portal_hint": "",
+  "trusted_portal_hosts": [],
+  "kick_other_sessions": false,
+  "allow_unverified_scheduled_refresh": false
+}
