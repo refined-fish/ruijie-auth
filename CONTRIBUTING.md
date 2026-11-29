@@ -17,6 +17,14 @@ go vet ./...
 
 构建 Windows amd64、Linux amd64 和 Linux arm64 三个目标：
 
+Windows（PowerShell）：
+
+```powershell
+.\scripts\build.ps1 -Version dev
+```
+
+Linux/POSIX shell：
+
 ```sh
 VERSION=dev ./scripts/build.sh
 ```
@@ -45,8 +53,8 @@ VERSION=dev ./scripts/build.sh
 发布者应使用确定性归档脚本，并把生成文件作为 GitHub Release 附件：
 
 ```sh
-./scripts/release-source.sh 0.1.3 ./dist
-sha256sum ./dist/ruijie-auth-0.1.3.tar.gz
+./scripts/release-source.sh 0.2.0 ./dist
+sha256sum ./dist/ruijie-auth-0.2.0.tar.gz
 ```
 
 脚本只收录公开、可构建源码、稳定开发文档和标准项目文件；agent 配置、过程记录和构建产物不会进入归档。相同版本、相同输入及相同 `SOURCE_DATE_EPOCH` 应生成相同 SHA-256。

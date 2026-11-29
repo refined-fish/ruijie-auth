@@ -13,7 +13,14 @@ func (e *Engine) Run(ctx context.Context) Event {
 	failures := 0
 	retryDelay := e.cfg.RetryFirst
 	var nextRetry time.Time
-	nextRefresh := nextScheduledAfter(e.now(), e.cfg.RefreshClockMins)
+	scheduledMode := e.cfg.Mode == "scheduled" || e.cfg.Mode == "guard_and_scheduled"
+	var nextRefresh time.Time
+	if scheduledMode {
+		nextRefresh = nextScheduledAfter(e.now(), e.cfg.RefreshClockMins)
+	}
+	if scheduledMode && !nextRefresh.IsZero() && last.OK && last.NextActionAt == "" {
+		last = e.event(true, "online", last.Code, false, false, last.Message, nextRefresh, nil)
+	}
 	var nextKeepalive time.Time
 	if e.session.KeepaliveMinutes > 0 {
 		nextKeepalive = e.now().Add(time.Duration(e.session.KeepaliveMinutes) * time.Minute)
@@ -32,7 +39,6 @@ func (e *Engine) Run(ctx context.Context) Event {
 		case <-ctx.Done():
 			return e.event(true, "stopped", "stopped", false, false, "daemon stopped", time.Time{}, nil)
 		case now := <-ticker.C:
-			scheduledMode := e.cfg.Mode == "scheduled" || e.cfg.Mode == "guard_and_scheduled"
 			if scheduledMode && !nextRefresh.IsZero() && !now.Before(nextRefresh) {
 				if !e.scheduledRefreshAllowed() {
 					last = e.event(true, "online", "scheduled_refresh_skipped_unverified_credentials", false, true, "scheduled refresh was skipped because this process has not yet authenticated with the configured credentials; the current session was left untouched", time.Time{}, nil)
@@ -40,6 +46,11 @@ func (e *Engine) Run(ctx context.Context) Event {
 					last = e.Refresh(ctx)
 					needsRecovery = !last.OK
 					authBlocked = !last.OK && !last.Retryable
+					if last.OK {
+						failures = 0
+						retryDelay = e.cfg.RetryFirst
+						nextRetry = time.Time{}
+					}
 				}
 				nextRefresh = nextScheduledAfter(e.now().Add(time.Minute), e.cfg.RefreshClockMins)
 				if last.OK && e.session.KeepaliveMinutes > 0 {
@@ -69,7 +80,6 @@ func (e *Engine) Run(ctx context.Context) Event {
 				nextRetry = time.Time{}
 				needsRecovery = false
 				authBlocked = false
-				_ = e.recoverSession(ctx)
 				if e.lastState.State != "online" {
 					last = e.event(true, "online", "online", false, false, "internet access is available", nextRefresh, nil)
 				}
@@ -98,11 +108,20 @@ func (e *Engine) Run(ctx context.Context) Event {
 						nextKeepalive = e.futureAfter(time.Duration(e.session.KeepaliveMinutes) * time.Minute)
 					}
 				} else if last.Retryable {
-					nextRetry = e.futureAfter(withJitter(retryDelay))
-					retryDelay *= 2
-					if retryDelay > e.cfg.RetryLimit {
-						retryDelay = e.cfg.RetryLimit
+					delay := withJitter(retryDelay)
+					if last.Code == "portal_unsupported" {
+						unsupportedWait := e.cfg.RetryLimit
+						if unsupportedWait <= 0 {
+							unsupportedWait = retryDelay
+						}
+						delay = withJitter(unsupportedWait)
+					} else {
+						retryDelay *= 2
+						if e.cfg.RetryLimit > 0 && retryDelay > e.cfg.RetryLimit {
+							retryDelay = e.cfg.RetryLimit
+						}
 					}
+					nextRetry = e.futureAfter(delay)
 					last = e.event(false, last.State, last.Code, true, last.InteractionRequired, last.Message, nextRetry, nil)
 				} else {
 					authBlocked = true

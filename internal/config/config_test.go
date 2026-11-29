@@ -21,6 +21,12 @@ func TestRuntimeParsesScheduledModes(t *testing.T) {
 	if len(runtime.RefreshClockMins) != 2 || runtime.RefreshClockMins[0] != 90 || runtime.RefreshClockMins[1] != 240 {
 		t.Fatalf("unexpected refresh schedule: %#v", runtime.RefreshClockMins)
 	}
+	if runtime.ProbeEvery != 30*time.Second || runtime.FailureThreshold != 2 {
+		t.Fatalf("unexpected default timing: probe_interval=%s failure_threshold=%d", runtime.ProbeEvery, runtime.FailureThreshold)
+	}
+	if len(runtime.Probes) != 4 || runtime.Probes[0].URL != "http://connectivitycheck.platform.hicloud.com/generate_204" {
+		t.Fatalf("unexpected default probes: %#v", runtime.Probes)
+	}
 }
 
 func TestRuntimeRejectsHTTPSProbe(t *testing.T) {

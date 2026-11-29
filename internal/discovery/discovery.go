@@ -44,10 +44,13 @@ func New(probes []config.Probe, timeout time.Duration) *Discoverer {
 	// Captive portal traffic must use the selected machine's direct route. A
 	// desktop proxy could otherwise make a disconnected client look online.
 	transport.Proxy = nil
-	transport.DialContext = (&net.Dialer{
+	dialer := &net.Dialer{
 		Timeout:   timeout,
 		KeepAlive: 30 * time.Second,
-	}).DialContext
+	}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return dialer.DialContext(ctx, preferIPv4Network(network, addr), addr)
+	}
 	transport.ResponseHeaderTimeout = timeout
 
 	return &Discoverer{
@@ -60,6 +63,21 @@ func New(probes []config.Probe, timeout time.Duration) *Discoverer {
 		},
 		probes:  append([]config.Probe(nil), probes...),
 		timeout: timeout,
+	}
+}
+
+func preferIPv4Network(network, addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err == nil {
+		if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+			return network
+		}
+	}
+	switch network {
+	case "tcp", "tcp4", "tcp6":
+		return "tcp4"
+	default:
+		return network
 	}
 }
 
@@ -129,7 +147,7 @@ func (d *Discoverer) checkProbe(ctx context.Context, probe config.Probe) (bool, 
 		return false, false, nil, err
 	}
 	seen := map[string]bool{}
-	for hop := 0; hop < 5; hop++ {
+	for hop := 0; hop < 8; hop++ {
 		if seen[current.String()] {
 			return false, true, nil, errors.New("redirect loop while probing")
 		}
@@ -143,6 +161,9 @@ func (d *Discoverer) checkProbe(ctx context.Context, probe config.Probe) (bool, 
 		request.Header.Set("Accept", "text/html,*/*;q=0.8")
 		response, err := d.client.Do(request)
 		if err != nil {
+			if hop > 0 && isEPortalLanding(current) {
+				return false, true, nil, err
+			}
 			return false, false, nil, err
 		}
 		body, readErr := readLimited(response.Body, 256<<10)
@@ -155,11 +176,25 @@ func (d *Discoverer) checkProbe(ctx context.Context, probe config.Probe) (bool, 
 			return true, true, nil, nil
 		}
 
+		if isEPortalLanding(current) {
+			if next := nextEPortalLanding(current, response, body); next != nil && next.String() != current.String() {
+				current = next
+				continue
+			}
+			return false, true, current, nil
+		}
+
 		candidates := candidateURLs(current, response, body)
+		var landingCandidate *url.URL
 		for _, candidate := range candidates {
 			if isEPortalLanding(candidate) {
-				return false, true, candidate, nil
+				landingCandidate = candidate
+				break
 			}
+		}
+		if landingCandidate != nil {
+			current = landingCandidate
+			continue
 		}
 		if len(candidates) == 0 {
 			return false, true, nil, nil
@@ -235,6 +270,45 @@ func candidateURLs(base *url.URL, response *http.Response, body []byte) []*url.U
 		}
 	}
 	return result
+}
+
+func nextEPortalLanding(current *url.URL, response *http.Response, body []byte) *url.URL {
+	if response.StatusCode >= 300 && response.StatusCode < 400 {
+		if location := strings.TrimSpace(response.Header.Get("Location")); location != "" {
+			if parsed, err := url.Parse(location); err == nil {
+				resolved := current.ResolveReference(parsed)
+				if (resolved.Scheme == "http" || resolved.Scheme == "https") && resolved.Hostname() != "" {
+					if resolved.RawQuery == "" && current.RawQuery != "" && strings.EqualFold(resolved.Hostname(), current.Hostname()) {
+						resolved.RawQuery = current.RawQuery
+					}
+					if isEPortalLanding(resolved) {
+						return resolved
+					}
+				}
+			}
+		}
+	}
+	text := html.UnescapeString(string(body))
+	for _, expression := range []*regexp.Regexp{metaRefreshRE, locationRE, replaceRE} {
+		for _, match := range expression.FindAllStringSubmatch(text, 4) {
+			if len(match) <= 1 {
+				continue
+			}
+			raw := strings.Trim(strings.TrimSpace(match[1]), "\"'")
+			parsed, err := url.Parse(raw)
+			if err != nil {
+				continue
+			}
+			resolved := current.ResolveReference(parsed)
+			if (resolved.Scheme != "http" && resolved.Scheme != "https") || resolved.Hostname() == "" {
+				continue
+			}
+			if isEPortalLanding(resolved) {
+				return resolved
+			}
+		}
+	}
+	return nil
 }
 
 func isEPortalLanding(candidate *url.URL) bool {

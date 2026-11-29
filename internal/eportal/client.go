@@ -26,7 +26,10 @@ type Client struct {
 func NewClient(timeout time.Duration, trustedHosts []string) *Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	transport.DialContext = (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext
+	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return dialer.DialContext(ctx, preferIPv4Network(network, addr), addr)
+	}
 	transport.ResponseHeaderTimeout = timeout
 	trusted := make(map[string]bool, len(trustedHosts))
 	for _, host := range trustedHosts {
@@ -41,6 +44,21 @@ func NewClient(timeout time.Duration, trustedHosts []string) *Client {
 			},
 		},
 		trustedHosts: trusted,
+	}
+}
+
+func preferIPv4Network(network, addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err == nil {
+		if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+			return network
+		}
+	}
+	switch network {
+	case "tcp", "tcp4", "tcp6":
+		return "tcp4"
+	default:
+		return network
 	}
 }
 
@@ -69,7 +87,7 @@ func (c *Client) checkTrusted(portal *Portal) error {
 	host := strings.ToLower(portal.BaseURL.Host)
 	hostname := strings.ToLower(portal.BaseURL.Hostname())
 	if !c.trustedHosts[host] && !c.trustedHosts[hostname] {
-		return fmt.Errorf("portal host is not in trusted_portal_hosts")
+		return ErrUntrustedPortal
 	}
 	return nil
 }
@@ -215,11 +233,12 @@ func (c *Client) Login(ctx context.Context, bootstrap *Bootstrap, username, pass
 		if len([]rune(password)) >= 150 {
 			return AuthResult{}, ErrUnsupportedPasswordLength
 		}
-		if bootstrap.Portal.MAC == "" {
-			return AuthResult{}, errors.New("portal context lacks mac required by password encryption")
+		mac := bootstrap.Portal.MAC
+		if mac == "" {
+			mac = "111111111"
 		}
 		var err error
-		passwordField, err = rsaEncryptString(password+">"+bootstrap.Portal.MAC, page.PublicKeyModulus, page.PublicKeyExponent)
+		passwordField, err = rsaEncryptString(password+">"+mac, page.PublicKeyModulus, page.PublicKeyExponent)
 		if err != nil {
 			return AuthResult{}, fmt.Errorf("encrypt password: %w", err)
 		}
@@ -380,34 +399,103 @@ func (c *Client) RecoverSession(ctx context.Context, portal *Portal) (Session, e
 }
 
 func (c *Client) request(ctx context.Context, method, endpoint, form string, portal *Portal) ([]byte, error) {
-	request, err := http.NewRequestWithContext(ctx, method, endpoint, strings.NewReader(form))
+	currentURL, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, err
 	}
-	request.Header.Set("Accept", "application/json,text/javascript,*/*;q=0.8")
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-	request.Header.Set("User-Agent", "ruijie-auth/1")
-	request.Header.Set("Origin", portal.Origin)
-	if portal.Landing != nil {
-		request.Header.Set("Referer", portal.Landing.String())
+	for hop := 0; hop < 3; hop++ {
+		request, err := http.NewRequestWithContext(ctx, method, currentURL.String(), strings.NewReader(form))
+		if err != nil {
+			return nil, err
+		}
+		request.Header.Set("Accept", "application/json,text/javascript,*/*;q=0.8")
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+		request.Header.Set("User-Agent", "ruijie-auth/1")
+		if portal != nil {
+			request.Header.Set("Origin", portal.Origin)
+			if portal.Landing != nil {
+				request.Header.Set("Referer", portal.Landing.String())
+			}
+		}
+		response, err := c.http.Do(request)
+		if err != nil {
+			return nil, &TransientError{Err: err}
+		}
+		if isRedirectStatus(response.StatusCode) {
+			io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
+			response.Body.Close()
+			location := strings.TrimSpace(response.Header.Get("Location"))
+			if location == "" {
+				return nil, fmt.Errorf("portal returned HTTP %d without Location", response.StatusCode)
+			}
+			next, err := currentURL.Parse(location)
+			if err != nil {
+				return nil, fmt.Errorf("portal returned invalid redirect URL: %w", err)
+			}
+			if (next.Scheme != "http" && next.Scheme != "https") || !strings.EqualFold(next.Hostname(), currentURL.Hostname()) {
+				return nil, errors.New("portal API redirect left the current host")
+			}
+			if strings.EqualFold(currentURL.Scheme, "https") && !strings.EqualFold(next.Scheme, "https") {
+				return nil, errors.New("portal API redirect downgraded HTTPS to HTTP")
+			}
+			if len(c.trustedHosts) > 0 {
+				nextHost := strings.ToLower(next.Host)
+				nextHostname := strings.ToLower(next.Hostname())
+				if !c.trustedHosts[nextHost] && !c.trustedHosts[nextHostname] {
+					return nil, ErrUntrustedPortal
+				}
+			}
+			if portal != nil {
+				portal.Origin = next.Scheme + "://" + next.Host
+				if portal.BaseURL != nil {
+					updatedBase := *portal.BaseURL
+					updatedBase.Scheme = next.Scheme
+					updatedBase.Host = next.Host
+					portal.BaseURL = &updatedBase
+				}
+				if portal.Landing != nil {
+					updatedLanding := *portal.Landing
+					updatedLanding.Scheme = next.Scheme
+					updatedLanding.Host = next.Host
+					portal.Landing = &updatedLanding
+				}
+			}
+			currentURL = next
+			continue
+		}
+		if response.StatusCode != http.StatusOK {
+			io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
+			response.Body.Close()
+			statusErr := fmt.Errorf("portal returned HTTP %d", response.StatusCode)
+			if isTransientHTTPStatus(response.StatusCode) {
+				return nil, &TransientError{Err: statusErr}
+			}
+			return nil, statusErr
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, maxResponseBody+1))
+		response.Body.Close()
+		if readErr != nil {
+			return nil, &TransientError{Err: readErr}
+		}
+		if len(body) > maxResponseBody {
+			return nil, errors.New("portal response exceeds size limit")
+		}
+		return body, nil
 	}
-	response, err := c.http.Do(request)
-	if err != nil {
-		return nil, err
+	return nil, &TransientError{Err: errors.New("too many redirects calling portal API")}
+}
+
+func isRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
-		return nil, fmt.Errorf("portal returned HTTP %d", response.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBody+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(body) > maxResponseBody {
-		return nil, errors.New("portal response exceeds size limit")
-	}
-	return body, nil
+}
+
+func isTransientHTTPStatus(code int) bool {
+	return code >= http.StatusInternalServerError || code == http.StatusRequestTimeout || code == http.StatusTooManyRequests
 }
 
 func decodeJSON(data []byte, target any) error {

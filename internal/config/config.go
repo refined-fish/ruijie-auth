@@ -61,18 +61,18 @@ func Defaults() File {
 		SchemaVersion:    SchemaVersion,
 		Mode:             "guard",
 		PasswordMode:     "auto",
-		ProbeInterval:    "60s",
-		FailureThreshold: 3,
+		ProbeInterval:    "30s",
+		FailureThreshold: 2,
 		RequestTimeout:   "8s",
 		RetryInitial:     "5s",
 		RetryMax:         "5m",
 		RefreshDelay:     "3s",
 		StateFile:        "ruijie-auth-state.json",
 		Probes: []Probe{
-			{URL: "http://connectivitycheck.gstatic.com/generate_204", Status: 204},
-			{URL: "http://www.gstatic.com/generate_204", Status: 204},
-			{URL: "http://www.msftconnecttest.com/connecttest.txt", Status: 200, BodyEquals: "Microsoft Connect Test"},
+			{URL: "http://connectivitycheck.platform.hicloud.com/generate_204", Status: 204},
+			{URL: "http://wifi.vivo.com.cn/generate_204", Status: 204},
 			{URL: "http://captive.apple.com/hotspot-detect.html", Status: 200, BodyContains: "Success"},
+			{URL: "http://www.msftconnecttest.com/connecttest.txt", Status: 200, BodyEquals: "Microsoft Connect Test"},
 		},
 	}
 }

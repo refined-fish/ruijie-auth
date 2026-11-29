@@ -8,17 +8,17 @@
 
 ## 当前能力
 
-- 使用多个标准 HTTP 探针判断在线、受限网络和网络不可达；不会把单次超时立即判成掉线。
-- 识别 HTTP 30x、HTML meta refresh 和常见 JavaScript 门户跳转。
-- 自动取得本次 DHCP/接入会话生成的完整 ePortal 查询串，不要求用户填写服务器、IP、MAC 或 NAS 参数。
-- 实时调用 `pageInfo` 获取密码加密开关和 RSA 公钥。
+- 使用多个标准 HTTP 探针判断在线、受限网络和网络不可达（默认优先 IPv4 拨号，避免双栈围墙花园的 IPv6 黑洞与源地址错配）；不会把单次超时立即判成掉线。
+- 识别 HTTP 30x、HTML meta refresh 和常见 JavaScript 门户跳转，并在发现落地页后继续跟随同主机 `http -> https` 协议升级。
+- 自动取得本次 DHCP/接入会话生成的完整 ePortal 查询串，不要求用户填写服务器、IP、MAC 或 NAS 参数；缺失 `mac` 时按前端规范回退默认占位值。
+- 实时调用 `pageInfo` 获取密码加密开关和 RSA 公钥；支持同主机无降级 API 重定向。
 - 兼容当前门户 `security.js` 的反转、小端分块、裸 RSA 算法；绝不内置公钥。
 - 提供 `auto`、`encrypted`、`plaintext` 三种明确密码模式；不会在加密失败后偷偷降级为明文。
 - 实时调用 `getServices`，按服务内部值或页面显示名精确匹配接入服务。
 - 登录后解析业务 JSON，并容忍 `getOnlineUserInfo: wait -> success` 的传播延迟。
-- 服务端返回正数 `keepaliveInterval` 时才调用 ePortal keepalive；否则只做在线守护。
+- 服务端返回正数 `keepaliveInterval` 时才调用 ePortal keepalive；否则在线期间对门户保持零轮询，只做外部探针守护。
 - 支持掉线重登、定时刷新、两者组合，以及默认关闭的“服务器明确提供可注销会话令牌时踢线”。
-- 指数退避、随机抖动、响应体上限、统一超时和不可重试错误熔断。
+- 指数退避、随机抖动、响应体上限、统一超时；对网络/网关瞬态故障自动自愈，对凭据错误、渠道拒绝和验证码等业务拒绝立即熔断停发，避免触发风控。
 - 账号、密码、RSA 密文、完整门户查询串、MAC 和 `userIndex` 不进入日志或状态文件。
 
 ## 支持目标
@@ -91,8 +91,8 @@ Linux 命令相同，只需换成对应二进制路径。守护程序保持前�
   "service": "请替换为登录页面上的接入服务名称",
   "mode": "guard",
   "refresh_at": [],
-  "probe_interval": "60s",
-  "failure_threshold": 3,
+  "probe_interval": "30s",
+  "failure_threshold": 2,
   "request_timeout": "8s",
   "retry_initial": "5s",
   "retry_max": "5m",
@@ -121,7 +121,7 @@ Linux 命令相同，只需换成对应二进制路径。守护程序保持前�
 }
 ```
 
-它不是软件版本号，不要改成 `0.1.2` 或其他数字。未来配置结构发生不兼容变化时，程序和文档会一起说明新的值。
+它不是软件版本号，不要改成 `0.2.0` 或其他数字。未来配置结构发生不兼容变化时，程序和文档会一起说明新的值。
 
 ### JSON 最容易写错的地方
 
@@ -157,7 +157,7 @@ Linux 命令相同，只需换成对应二进制路径。守护程序保持前�
 | `encrypted` | 只允许门户实时提供的 RSA 路径；门户没有可用公钥时停止，不会偷偷发送明文 | 明确禁止明文时使用 |
 | `plaintext` | 显式提交 `passwordEncrypt=false`，兼容原始 shell 脚本 | 仅在已知校园门户需要此方式时使用 |
 
-即使选择 `encrypted`，当前门户本身仍是 HTTP：动态 RSA 可以降低被动抓包直接看到密码的风险，但不能防止主动中间人伪造门户。建议校园网使用独立密码，不要与邮箱、支付或其他重要账号共用。
+即使选择 `encrypted`，部分未升级的门户仍可能使用 HTTP 传输；已启用 HTTPS 的门户在首次 HTTP 探针劫持或 `http -> https` 跳转阶段同样暴露于本地网络路径。建议校园网使用独立密码，不要与邮箱、支付或其他重要账号共用。
 
 ### 选择运行模式
 
@@ -211,8 +211,8 @@ Linux 命令相同，只需换成对应二进制路径。守护程序保持前�
 
 | 字段 | 默认值 | 实际作用 | 普通用户建议 |
 |---|---:|---|---|
-| `probe_interval` | `60s` | 两轮联网检查之间的间隔 | 默认较省资源；希望更快恢复可尝试 `20s` 或 `10s` |
-| `failure_threshold` | `3` | 连续多少轮发现门户后才重新认证 | 保持 `3`，可过滤偶发网络抖动 |
+| `probe_interval` | `30s` | 两轮联网检查之间的间隔 | 默认平衡了恢复速度与低负载；不建议调至 `5s` 以下 |
+| `failure_threshold` | `2` | 连续多少轮发现门户后才重新认证 | 保持 `2`，可过滤偶发网络抖动 |
 | `request_timeout` | `8s` | 每个 HTTP 请求最长等待时间 | 保持默认；网络很慢时可适当增加 |
 | `retry_initial` | `5s` | 可重试认证失败后的初始等待 | 保持默认 |
 | `retry_max` | `5m` | 指数退避的最长等待 | 保持默认，避免故障时频繁请求门户 |
@@ -285,7 +285,7 @@ Linux 命令相同，只需换成对应二进制路径。守护程序保持前�
 {
   "probes": [
     {
-      "url": "http://connectivitycheck.gstatic.com/generate_204",
+      "url": "http://connectivitycheck.platform.hicloud.com/generate_204",
       "status": 204
     },
     {
@@ -380,13 +380,13 @@ ruijie-auth help [COMMAND]
 Windows/PowerShell：
 
 ```powershell
-.\scripts\build.ps1 -Version 0.1.2
+.\scripts\build.ps1 -Version 0.2.0
 ```
 
 Linux/POSIX shell：
 
 ```sh
-VERSION=0.1.3 \
+VERSION=0.2.0 \
 COMMIT="$(git rev-parse --short HEAD)" \
 BUILD_DATE="$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
 ./scripts/build.sh
@@ -397,8 +397,8 @@ BUILD_DATE="$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
 发布时应生成确定性源码附件，而不是让下游构建依赖 GitHub 自动生成归档：
 
 ```sh
-./scripts/release-source.sh 0.1.3 ./dist
-sha256sum ./dist/ruijie-auth-0.1.3.tar.gz
+./scripts/release-source.sh 0.2.0 ./dist
+sha256sum ./dist/ruijie-auth-0.2.0.tar.gz
 ```
 
 相同源码、版本和 `SOURCE_DATE_EPOCH` 会生成相同归档哈希。发布流程和收录边界见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
@@ -415,7 +415,7 @@ sha256sum ./dist/ruijie-auth-0.1.3.tar.gz
 
 ## 安全说明与限制
 
-- 当前校园门户本身使用 HTTP。动态 RSA 能降低被动监听泄密，但公钥同样经 HTTP 下发，无法抵御主动中间人替换。
+- 对仅 HTTP 传输的旧门户或未配置白名单环境，动态 RSA 能降低被动监听泄密，但无法抵御主动中间人伪造。
 - `password_mode=plaintext` 会按旧脚本方式发送 `passwordEncrypt=false` 和明文密码，只应给校园网使用独立密码。
 - 自动认证前会验证 ePortal 路径、`pageInfo`、动态公钥、`getServices` 和 API 同源；高风险环境建议配置 `trusted_portal_hosts`。
 - 当前门户旧式 RSA 对码点大于 255 的密码字符存在非标准截断。程序会安全拒绝这类密码，而不是循环提交错误密文。

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/refined-fish/ruijie-auth/internal/config"
@@ -112,7 +111,6 @@ func (e *Engine) EnsureOnline(ctx context.Context) Event {
 	outcome := e.discovery.Check(ctx)
 	switch outcome.Status {
 	case discovery.Online:
-		e.recoverSession(ctx)
 		return e.event(true, "online", "online", false, false, "internet access is already available", time.Time{}, nil)
 	case discovery.CaptivePortal:
 		return e.authenticate(ctx, outcome.Landing, true)
@@ -279,11 +277,14 @@ func (e *Engine) recoverSession(ctx context.Context) error {
 }
 
 func (e *Engine) portalError(prefix string, err error) Event {
-	code := "portal_unsupported"
-	if strings.Contains(strings.ToLower(err.Error()), "trusted_portal_hosts") {
-		code = "portal_untrusted"
+	if errors.Is(err, eportal.ErrUntrustedPortal) {
+		return e.event(false, "portal_unsupported", "portal_untrusted", false, true, prefix+"; portal host is not trusted and credentials were not sent", time.Time{}, nil)
 	}
-	return e.event(false, code, code, false, false, prefix+"; credentials were not sent", time.Time{}, nil)
+	var transient *eportal.TransientError
+	if errors.As(err, &transient) {
+		return e.event(false, "authentication_failed", "portal_unreachable", true, false, prefix+"; portal is temporarily unreachable and credentials were not sent", time.Time{}, nil)
+	}
+	return e.event(false, "portal_unsupported", "portal_unsupported", true, false, prefix+"; credentials were not sent", time.Time{}, nil)
 }
 
 func (e *Engine) event(ok bool, stateName, code string, retryable, interaction bool, message string, next time.Time, data any) Event {

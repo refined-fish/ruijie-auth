@@ -1,11 +1,32 @@
 package eportal
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"path"
 	"strings"
 )
+
+var ErrUntrustedPortal = errors.New("portal host is not in trusted_portal_hosts")
+
+type TransientError struct {
+	Err error
+}
+
+func (e *TransientError) Error() string {
+	if e == nil || e.Err == nil {
+		return "transient portal error"
+	}
+	return e.Err.Error()
+}
+
+func (e *TransientError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 type Portal struct {
 	Origin   string

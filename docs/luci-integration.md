@@ -63,7 +63,8 @@ ACL 必须与上述只读 5 项、写入 6 项精确对应。不要授予 `fs.ex
 | `service_rejected` | 接入服务已变化，展示实时列表 |
 | `captcha_required` | 需要交互，停止自动重试 |
 | `portal_untrusted` | 门户不在白名单 |
-| `portal_unsupported` | 未识别的认证协议 |
+| `portal_unreachable` | 门户暂不可达，将按指数退避重试且未发送凭据 |
+| `portal_unsupported` | 门户响应不符合受支持协议，将低频复查且未发送凭据 |
 | `services_unavailable_online` | 当前在线但尚无接入服务缓存，等待下次门户出现 |
 
 状态文件不会包含密码、账号、完整门户 query、MAC、RSA 密文或 `userIndex`。可包含门户 base URL、已选接入服务、接入服务缓存、上次成功时间和下次动作时间。
@@ -84,7 +85,7 @@ request_timeout         -> request_timeout
 retry_initial           -> retry_initial
 retry_max               -> retry_max
 refresh_delay           -> refresh_delay
-portal_hint             -> portal_hint（只允许无 query/fragment/userinfo 的 HTTP 基础地址）
+portal_hint             -> portal_hint（只允许无 query/fragment/userinfo 的 HTTP/HTTPS 基础地址）
 kick_other_sessions     -> kick_other_sessions
 allow_unverified_scheduled_refresh -> allow_unverified_scheduled_refresh
 trusted_portal_hosts    -> trusted_portal_hosts 数组
