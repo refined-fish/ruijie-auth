@@ -34,6 +34,37 @@ func TestCheckRequiresTwoMatchingOnlineProbes(t *testing.T) {
 	}
 }
 
+func TestCheckReturnsEarlyWhenEnoughProbesMatchOnline(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/slow" {
+			select {
+			case <-request.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+			writer.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writer.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	discoverer := New([]config.Probe{
+		{URL: server.URL + "/fast1", Status: http.StatusNoContent},
+		{URL: server.URL + "/fast2", Status: http.StatusNoContent},
+		{URL: server.URL + "/slow", Status: http.StatusNoContent},
+	}, 2*time.Second)
+
+	started := time.Now()
+	outcome := discoverer.Check(context.Background())
+	elapsed := time.Since(started)
+	if outcome.Status != Online || outcome.OnlineMatches != 2 {
+		t.Fatalf("unexpected outcome: %#v", outcome)
+	}
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("Check waited for slow probe instead of returning early: elapsed=%s", elapsed)
+	}
+}
+
 func TestCheckExtractsJavaScriptPortalLandingAndIgnoresBodyLinks(t *testing.T) {
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {

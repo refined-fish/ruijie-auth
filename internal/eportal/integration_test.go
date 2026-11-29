@@ -66,7 +66,7 @@ func TestClientBootstrapAndLoginWireFormat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := NewClient(2*time.Second, nil)
+	client := NewClient(2 * time.Second)
 	bootstrap, err := client.Bootstrap(context.Background(), portal)
 	if err != nil {
 		t.Fatal(err)
@@ -75,7 +75,7 @@ func TestClientBootstrapAndLoginWireFormat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := client.Login(context.Background(), bootstrap, "student", "p@ssw0rd", "auto", service)
+	result, err := client.Login(context.Background(), bootstrap, "student", "p@ssw0rd", service)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestClientBootstrapAndLoginWireFormat(t *testing.T) {
 	}
 }
 
-func TestClientExplicitPlaintextMode(t *testing.T) {
+func TestClientFollowsPortalPlaintextFlagWhenEncryptionDisabled(t *testing.T) {
 	const rawQuery = "wlanuserip=opaque&mac=0123456789abcdef0123456789abcdef&nasip=n"
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -92,7 +92,7 @@ func TestClientExplicitPlaintextMode(t *testing.T) {
 		body := string(bodyBytes)
 		switch request.URL.Query().Get("method") {
 		case "pageInfo":
-			fmt.Fprintf(writer, `{"passwordEncrypt":"true","publicKeyExponent":"10001","publicKeyModulus":%q}`, strings.Repeat("a", 128))
+			fmt.Fprint(writer, `{"passwordEncrypt":"false"}`)
 		case "getServices":
 			serviceJSON, _ := json.Marshal([]map[string]string{{"serviceName": "default-access", "serviceShowName": "默认接入服务", "serviceDefault": "true"}})
 			response, _ := json.Marshal(map[string]string{"serviceJson": string(serviceJSON)})
@@ -102,7 +102,7 @@ func TestClientExplicitPlaintextMode(t *testing.T) {
 				t.Errorf("plaintext password was not double encoded: %q", body)
 			}
 			if !strings.HasSuffix(body, "passwordEncrypt=false") {
-				t.Errorf("plaintext mode did not disable passwordEncrypt: %q", body)
+				t.Errorf("plaintext portal flag did not disable passwordEncrypt: %q", body)
 			}
 			fmt.Fprint(writer, `{"result":"success","userIndex":"token"}`)
 		default:
@@ -113,12 +113,12 @@ func TestClientExplicitPlaintextMode(t *testing.T) {
 
 	landing, _ := url.Parse(server.URL + "/eportal/index.jsp?" + rawQuery)
 	portal, _ := ParseLanding(landing)
-	client := NewClient(time.Second, nil)
+	client := NewClient(time.Second)
 	bootstrap, err := client.Bootstrap(context.Background(), portal)
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := client.Login(context.Background(), bootstrap, "student", "plain pass+%", "plaintext", bootstrap.Services[0])
+	result, err := client.Login(context.Background(), bootstrap, "student", "plain pass+%", bootstrap.Services[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestClientFollowsSameHostRedirectPreservesPostAndDefaultsMAC(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := NewClient(2*time.Second, nil)
+	client := NewClient(2 * time.Second)
 	client.http.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 
 	bootstrap, err := client.Bootstrap(context.Background(), portal)
@@ -184,7 +184,7 @@ func TestClientFollowsSameHostRedirectPreservesPostAndDefaultsMAC(t *testing.T) 
 	if !strings.HasPrefix(portal.BaseURL.String(), httpsPortal.URL) {
 		t.Fatalf("portal BaseURL was not updated after redirect: %s", portal.BaseURL.String())
 	}
-	result, err := client.Login(context.Background(), bootstrap, "student", "p@ssw0rd", "auto", bootstrap.Services[0])
+	result, err := client.Login(context.Background(), bootstrap, "student", "p@ssw0rd", bootstrap.Services[0])
 	if err != nil {
 		t.Fatalf("login failed: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestClientRejectsCrossHostAndDowngradeRedirectsAndMarksTransientErrors(t *t
 
 	landing, _ := url.Parse(crossHost.URL + "/eportal/index.jsp?wlanuserip=1&mac=aa")
 	portal, _ := ParseLanding(landing)
-	client := NewClient(time.Second, nil)
+	client := NewClient(time.Second)
 	if _, err := client.Bootstrap(context.Background(), portal); err == nil {
 		t.Fatal("expected cross-host API redirect to fail")
 	} else {
@@ -218,7 +218,7 @@ func TestClientRejectsCrossHostAndDowngradeRedirectsAndMarksTransientErrors(t *t
 	defer downgrade.Close()
 	downgradeLanding, _ := url.Parse(downgrade.URL + "/eportal/index.jsp?wlanuserip=1&mac=aa")
 	downgradePortal, _ := ParseLanding(downgradeLanding)
-	tlsClient := NewClient(time.Second, nil)
+	tlsClient := NewClient(time.Second)
 	tlsClient.http.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	if _, err := tlsClient.Bootstrap(context.Background(), downgradePortal); err == nil || !strings.Contains(err.Error(), "downgraded") {
 		t.Fatalf("expected HTTPS->HTTP downgrade to fail, got %v", err)

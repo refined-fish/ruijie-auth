@@ -31,7 +31,7 @@ func run(args []string) int {
 			SchemaVersion: app.OutputSchemaVersion,
 			State:         "invalid_config",
 			Code:          "invalid_config",
-			Message:       "a command is required: run, once, refresh, logout, discover, services, status, validate-config, or version",
+			Message:       "a command is required: run, once, logout, discover, services, status, validate-config, or version",
 			UpdatedAt:     time.Now().UTC(),
 		})
 		return 2
@@ -115,8 +115,6 @@ func run(args []string) int {
 	switch command {
 	case "once":
 		event = engine.EnsureOnline(ctx)
-	case "refresh":
-		event = engine.Refresh(ctx)
 	case "logout":
 		event = engine.Logout(ctx)
 	case "discover":
@@ -131,7 +129,7 @@ func run(args []string) int {
 
 func isKnownCommand(command string) bool {
 	switch command {
-	case "run", "once", "refresh", "logout", "discover", "services", "status", "validate-config":
+	case "run", "once", "logout", "discover", "services", "status", "validate-config":
 		return true
 	default:
 		return false
@@ -146,7 +144,6 @@ func helpEvent(topic string) app.Event {
 	usage := map[string]string{
 		"run":             "ruijie-auth run --config FILE",
 		"once":            "ruijie-auth once --config FILE",
-		"refresh":         "ruijie-auth refresh --config FILE",
 		"logout":          "ruijie-auth logout --config FILE",
 		"discover":        "ruijie-auth discover --config FILE",
 		"services":        "ruijie-auth services --config FILE",
@@ -161,7 +158,7 @@ func helpEvent(topic string) app.Event {
 		}
 		return app.Event{SchemaVersion: app.OutputSchemaVersion, OK: true, State: "ready", Code: "help", Message: "command usage", UpdatedAt: time.Now().UTC(), Data: map[string]any{"command": topic, "usage": line}}
 	}
-	commands := []string{"run", "once", "refresh", "logout", "discover", "services", "validate-config", "status", "version"}
+	commands := []string{"run", "once", "logout", "discover", "services", "validate-config", "status", "version"}
 	return app.Event{SchemaVersion: app.OutputSchemaVersion, OK: true, State: "ready", Code: "help", Message: "available commands", UpdatedAt: time.Now().UTC(), Data: map[string]any{"usage": "ruijie-auth <command> [options]", "commands": commands}}
 }
 

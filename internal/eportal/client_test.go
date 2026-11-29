@@ -46,8 +46,8 @@ func TestParseAuthResultDoesNotExposeAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Code != "credentials_rejected" {
-		t.Fatalf("unexpected code: %s", result.Code)
+	if result.Code != "credentials_rejected" || !result.Retryable || !result.InteractionRequired {
+		t.Fatalf("unexpected result metadata: %#v", result)
 	}
 	if result.Message != "账号 <account> 密码错误" {
 		t.Fatalf("account was not redacted: %q", result.Message)

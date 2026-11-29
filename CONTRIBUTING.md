@@ -35,7 +35,7 @@ VERSION=dev ./scripts/build.sh
 
 - 不要提交真实账号、密码、接入服务名称、私有门户地址、完整认证 URL、MAC、会话令牌、HAR、运行状态或日志。
 - 协议测试优先使用 `httptest` 和中性虚构数据；IP 示例使用文档保留地址，域名示例使用 `.invalid`。
-- 未知门户、验证码以及无法验证的协议变化必须安全停止，不得尝试猜测字段或隐式降级为明文。
+- 未知门户、验证码以及无法验证的协议变化不会盲目发送凭据；遇到服务端拒绝时延长重试间隔，避免触发风控。
 - 修改日志、错误或状态输出时，增加或保留相应的敏感信息防泄漏测试。
 
 ## 变更约定
@@ -53,8 +53,8 @@ VERSION=dev ./scripts/build.sh
 发布者应使用确定性归档脚本，并把生成文件作为 GitHub Release 附件：
 
 ```sh
-./scripts/release-source.sh 0.2.0 ./dist
-sha256sum ./dist/ruijie-auth-0.2.0.tar.gz
+./scripts/release-source.sh 0.3.0 ./dist
+sha256sum ./dist/ruijie-auth-0.3.0.tar.gz
 ```
 
 脚本只收录公开、可构建源码、稳定开发文档和标准项目文件；agent 配置、过程记录和构建产物不会进入归档。相同版本、相同输入及相同 `SOURCE_DATE_EPOCH` 应生成相同 SHA-256。

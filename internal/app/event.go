@@ -32,11 +32,11 @@ func (e Event) ExitCode() int {
 		return 2
 	case "network_unavailable", "restricted_network":
 		return 3
-	case "credentials_rejected", "service_rejected", "already_online", "kick_unsupported":
+	case "credentials_rejected", "service_rejected", "already_online":
 		return 4
 	case "captcha_required", "interaction_required":
 		return 5
-	case "portal_unsupported", "portal_untrusted":
+	case "portal_unsupported":
 		return 6
 	default:
 		if e.InteractionRequired {

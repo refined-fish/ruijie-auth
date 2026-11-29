@@ -17,7 +17,7 @@ import (
 	"github.com/refined-fish/ruijie-auth/internal/config"
 )
 
-func TestEngineAuthenticatesAndSafelyRefreshes(t *testing.T) {
+func TestEngineAuthenticatesLogsOutAndProtectsSecrets(t *testing.T) {
 	const (
 		modulus  = "94dd2a8675fb779e6b9f7103698634cd400f27a154afa67af6166a43fc26417222a79506d34cacc7641946abda1785b7acf9910ad6a0978c91ec84d40b71d2891379af19ffb333e7517e390bd26ac312fe940c340466b4a5d4af1d65c3b5944078f96a1a51a5a53e4bc302818b7c9f63c4a1b07bd7d874cef1c3d4b2f5eb7871"
 		rawQuery = "wlanuserip=opaque&mac=0123456789abcdef0123456789abcdef&nasip=n"
@@ -79,11 +79,11 @@ func TestEngineAuthenticatesAndSafelyRefreshes(t *testing.T) {
 		"username":          "student-account",
 		"password":          "p@ssw0rd",
 		"service":           "示例接入服务",
-		"mode":              "guard",
 		"probe_interval":    "10ms",
 		"request_timeout":   "1s",
-		"refresh_delay":     "1ms",
-		"failure_threshold": 2,
+		"failure_threshold": 1,
+		"retry_initial":     "20ms",
+		"retry_max":         "60ms",
 		"state_file":        statePath,
 		"probes": []config.Probe{
 			{URL: server.URL + "/probe1", Status: http.StatusNoContent},
@@ -112,8 +112,11 @@ func TestEngineAuthenticatesAndSafelyRefreshes(t *testing.T) {
 	if event := engine.EnsureOnline(context.Background()); !event.OK || event.Code != "authenticated" {
 		t.Fatalf("authentication failed: %#v", event)
 	}
-	if event := engine.Refresh(context.Background()); !event.OK {
-		t.Fatalf("refresh failed: %#v", event)
+	if event := engine.Logout(context.Background()); !event.OK || event.Code != "logged_out" {
+		t.Fatalf("logout failed: %#v", event)
+	}
+	if event := engine.EnsureOnline(context.Background()); !event.OK || event.Code != "authenticated" {
+		t.Fatalf("re-authentication failed: %#v", event)
 	}
 	if logins.Load() != 2 || logouts.Load() != 1 {
 		t.Fatalf("unexpected transaction counts: login=%d logout=%d", logins.Load(), logouts.Load())
@@ -139,7 +142,7 @@ func TestEngineAuthenticatesAndSafelyRefreshes(t *testing.T) {
 	}
 }
 
-func TestDaemonRecoversAfterTransientPortalBootstrapError(t *testing.T) {
+func TestDaemonRetriesFastOnTransientPortalMaintenanceWithoutLongCooldown(t *testing.T) {
 	const rawQuery = "wlanuserip=opaque&mac=0123456789abcdef0123456789abcdef&nasip=n"
 	var portalHealthy atomic.Bool
 	var online atomic.Bool
@@ -158,8 +161,13 @@ func TestDaemonRecoversAfterTransientPortalBootstrapError(t *testing.T) {
 		case "/eportal/InterFace.do":
 			switch request.URL.Query().Get("method") {
 			case "pageInfo":
-				if pageInfoCalls.Add(1) == 1 && !portalHealthy.Load() {
+				call := pageInfoCalls.Add(1)
+				if call == 1 {
 					writer.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				if call == 2 {
+					fmt.Fprint(writer, `<html>maintenance</html>`)
 					return
 				}
 				portalHealthy.Store(true)
@@ -187,14 +195,13 @@ func TestDaemonRecoversAfterTransientPortalBootstrapError(t *testing.T) {
 		"username":          "student",
 		"password":          "p@ssw0rd",
 		"service":           "默认接入服务",
-		"mode":              "guard",
-		"probe_interval":    "5ms",
+		"probe_interval":    "10ms",
 		"failure_threshold": 1,
 		"request_timeout":   "1s",
-		"retry_initial":     "5ms",
-		"retry_max":         "20ms",
-		"refresh_delay":     "1ms",
-		"state_file":        statePath,
+		// Long server-rejection backoff proves transient/maintenance errors ignore it.
+		"retry_initial": "5s",
+		"retry_max":     "10s",
+		"state_file":    statePath,
 		"probes": []config.Probe{
 			{URL: server.URL + "/probe1", Status: http.StatusNoContent},
 			{URL: server.URL + "/probe2", Status: http.StatusNoContent},
@@ -211,13 +218,18 @@ func TestDaemonRecoversAfterTransientPortalBootstrapError(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var sawUnreachable atomic.Bool
+	var sawUnsupported atomic.Bool
 	var doneOnce sync.Once
 	engine := NewEngine(cfg, func(event Event) {
-		if event.Code == "portal_unreachable" {
+		switch event.Code {
+		case "portal_unreachable":
 			sawUnreachable.Store(true)
-		}
-		if event.OK && event.Code == "authenticated" {
-			doneOnce.Do(cancel)
+		case "portal_unsupported":
+			sawUnsupported.Store(true)
+		case "authenticated":
+			if event.OK {
+				doneOnce.Do(cancel)
+			}
 		}
 	})
 
@@ -225,23 +237,24 @@ func TestDaemonRecoversAfterTransientPortalBootstrapError(t *testing.T) {
 	go func() { done <- engine.Run(ctx) }()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(1500 * time.Millisecond):
 		cancel()
-		t.Fatal("daemon did not recover after transient portal 502 error")
+		t.Fatal("daemon took too long or stalled on transient portal maintenance")
 	}
-	if !sawUnreachable.Load() {
-		t.Fatal("expected daemon to report portal_unreachable on 502 bootstrap error")
+	if !sawUnreachable.Load() || !sawUnsupported.Load() {
+		t.Fatalf("expected both portal_unreachable (%v) and portal_unsupported (%v)", sawUnreachable.Load(), sawUnsupported.Load())
 	}
-	if !online.Load() {
-		t.Fatal("expected daemon to authenticate on retry once portal recovered")
+	if !online.Load() || !portalHealthy.Load() {
+		t.Fatal("expected daemon to authenticate immediately once portal recovered")
 	}
 }
 
-func TestDaemonCircuitsOnRejectedCredentialsAndHasZeroOnlinePortalHits(t *testing.T) {
+func TestDaemonDelaysAndRecoversAfterServerRejectionWithoutHalting(t *testing.T) {
 	const rawQuery = "wlanuserip=opaque&mac=0123456789abcdef0123456789abcdef&nasip=n"
 	var loginCalls atomic.Int32
 	var portalCalls atomic.Int32
 	var online atomic.Bool
+	var allowLogin atomic.Bool
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
@@ -264,8 +277,15 @@ func TestDaemonCircuitsOnRejectedCredentialsAndHasZeroOnlinePortalHits(t *testin
 			case "getServices":
 				fmt.Fprint(writer, `{"serviceJson":"[{\"serviceName\":\"default-access\",\"serviceShowName\":\"默认接入服务\",\"serviceDefault\":\"true\"}]"}`)
 			case "login":
-				loginCalls.Add(1)
-				fmt.Fprint(writer, `{"result":"fail","message":"密码错误"}`)
+				call := loginCalls.Add(1)
+				if call <= 2 && !allowLogin.Load() {
+					fmt.Fprint(writer, `{"result":"fail","message":"密码错误"}`)
+					return
+				}
+				online.Store(true)
+				fmt.Fprint(writer, `{"result":"success","userIndex":"session-token","keepaliveInterval":"0"}`)
+			case "getOnlineUserInfo":
+				fmt.Fprint(writer, `{"result":"success","keepaliveInterval":"0"}`)
 			default:
 				http.NotFound(writer, request)
 			}
@@ -280,16 +300,13 @@ func TestDaemonCircuitsOnRejectedCredentialsAndHasZeroOnlinePortalHits(t *testin
 	data, _ := json.Marshal(map[string]any{
 		"schema_version":    1,
 		"username":          "student",
-		"password":          "wrong",
+		"password":          "updated-remotely",
 		"service":           "默认接入服务",
-		"mode":              "guard",
-		"refresh_at":        []string{"04:15"},
 		"probe_interval":    "5ms",
 		"failure_threshold": 1,
 		"request_timeout":   "1s",
-		"retry_initial":     "5ms",
-		"retry_max":         "10ms",
-		"refresh_delay":     "1ms",
+		"retry_initial":     "50ms",
+		"retry_max":         "80ms",
 		"state_file":        statePath,
 		"probes": []config.Probe{
 			{URL: server.URL + "/probe1", Status: http.StatusNoContent},
@@ -304,24 +321,38 @@ func TestDaemonCircuitsOnRejectedCredentialsAndHasZeroOnlinePortalHits(t *testin
 		t.Fatal(err)
 	}
 
-	// Verify online daemon makes zero requests to the portal even with refresh_at set in guard mode.
+	// Verify online daemon makes zero requests to the portal.
 	online.Store(true)
-	ctxOnline, cancelOnline := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	ctxOnline, cancelOnline := context.WithTimeout(context.Background(), 35*time.Millisecond)
 	defer cancelOnline()
 	NewEngine(cfg, nil).Run(ctxOnline)
 	if portalCalls.Load() != 0 {
-		t.Fatalf("expected 0 portal calls when online in guard mode, got %d", portalCalls.Load())
-	}
-	if status := ReadStatus(statePath); status.NextActionAt != "" {
-		t.Fatalf("guard mode should not emit scheduled next_action_at, got %q", status.NextActionAt)
+		t.Fatalf("expected 0 portal calls when online, got %d", portalCalls.Load())
 	}
 
-	// Verify rejected credentials trip circuit breaker and never retry login.
+	// Verify server rejections use retry_initial..retry_max backoff (not probe_interval spam)
+	// and automatically succeed once the remote user resolves the credential issue.
 	online.Store(false)
-	ctxBad, cancelBad := context.WithTimeout(context.Background(), 60*time.Millisecond)
-	defer cancelBad()
-	NewEngine(cfg, nil).Run(ctxBad)
-	if loginCalls.Load() != 1 {
-		t.Fatalf("expected circuit breaker to halt after 1 login attempt on credentials_rejected, got %d", loginCalls.Load())
+	ctxRetry, cancelRetry := context.WithCancel(context.Background())
+	defer cancelRetry()
+	var doneOnce sync.Once
+	engine := NewEngine(cfg, func(event Event) {
+		if event.Code == "credentials_rejected" && loginCalls.Load() == 2 {
+			allowLogin.Store(true)
+		}
+		if event.OK && event.Code == "authenticated" {
+			doneOnce.Do(cancelRetry)
+		}
+	})
+	done := make(chan Event, 1)
+	go func() { done <- engine.Run(ctxRetry) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cancelRetry()
+		t.Fatal("daemon stopped retrying or failed to recover after server rejection was resolved")
+	}
+	if !online.Load() || loginCalls.Load() != 3 {
+		t.Fatalf("expected recovery on 3rd attempt after backoff, online=%v loginCalls=%d", online.Load(), loginCalls.Load())
 	}
 }

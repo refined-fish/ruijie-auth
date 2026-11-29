@@ -15,17 +15,16 @@ import (
 )
 
 type Engine struct {
-	cfg                 config.Runtime
-	discovery           discoveryChecker
-	portalAPI           *eportal.Client
-	portal              *eportal.Portal
-	session             eportal.Session
-	service             eportal.Service
-	services            []eportal.Service
-	credentialsVerified bool
-	lastState           state.Snapshot
-	sink                func(Event)
-	now                 func() time.Time
+	cfg       config.Runtime
+	discovery discoveryChecker
+	portalAPI *eportal.Client
+	portal    *eportal.Portal
+	session   eportal.Session
+	service   eportal.Service
+	services  []eportal.Service
+	lastState state.Snapshot
+	sink      func(Event)
+	now       func() time.Time
 }
 
 type discoveryChecker interface {
@@ -36,7 +35,7 @@ func NewEngine(cfg config.Runtime, sink func(Event)) *Engine {
 	engine := &Engine{
 		cfg:       cfg,
 		discovery: discovery.New(cfg.Probes, cfg.Timeout),
-		portalAPI: eportal.NewClient(cfg.Timeout, cfg.TrustedPortalHosts),
+		portalAPI: eportal.NewClient(cfg.Timeout),
 		sink:      sink,
 		now:       time.Now,
 	}
@@ -48,9 +47,6 @@ func NewEngine(cfg config.Runtime, sink func(Event)) *Engine {
 		for _, service := range previous.AvailableServices {
 			engine.services = append(engine.services, eportal.Service{Name: service.Name, DisplayName: service.DisplayName, Default: service.Default})
 		}
-	}
-	if engine.portal == nil && cfg.PortalHint != "" {
-		engine.portal, _ = eportal.ParseBase(cfg.PortalHint)
 	}
 	return engine
 }
@@ -67,7 +63,7 @@ func (e *Engine) Discover(ctx context.Context) Event {
 	case discovery.CaptivePortal:
 		portal, err := eportal.ParseLanding(outcome.Landing)
 		if err != nil {
-			return e.event(false, "portal_unsupported", "portal_unsupported", false, false, "captive portal does not match the supported ePortal landing format", time.Time{}, nil)
+			return e.event(false, "portal_unsupported", "portal_unsupported", true, false, "captive portal does not match the supported ePortal landing format", time.Time{}, nil)
 		}
 		bootstrap, err := e.portalAPI.Bootstrap(ctx, portal)
 		if err != nil {
@@ -113,7 +109,7 @@ func (e *Engine) EnsureOnline(ctx context.Context) Event {
 	case discovery.Online:
 		return e.event(true, "online", "online", false, false, "internet access is already available", time.Time{}, nil)
 	case discovery.CaptivePortal:
-		return e.authenticate(ctx, outcome.Landing, true)
+		return e.authenticate(ctx, outcome.Landing)
 	case discovery.NetworkUnavailable:
 		return e.event(false, "network_unavailable", "network_unavailable", true, false, "network is unavailable", time.Time{}, nil)
 	default:
@@ -121,7 +117,7 @@ func (e *Engine) EnsureOnline(ctx context.Context) Event {
 	}
 }
 
-func (e *Engine) authenticate(ctx context.Context, landingURL fmt.Stringer, allowKick bool) Event {
+func (e *Engine) authenticate(ctx context.Context, landingURL fmt.Stringer) Event {
 	parsed, err := urlFromStringer(landingURL)
 	if err != nil {
 		return e.portalError("invalid portal landing", err)
@@ -136,67 +132,35 @@ func (e *Engine) authenticate(ctx context.Context, landingURL fmt.Stringer, allo
 	}
 	service, err := eportal.ResolveService(e.cfg.Service, bootstrap.Services)
 	if err != nil {
-		return e.event(false, "interaction_required", "service_rejected", false, true, "configured service is not present in the portal's live service list", time.Time{}, map[string]any{"available_services": bootstrap.Services})
+		return e.event(false, "interaction_required", "service_rejected", true, true, "configured service is not present in the portal's live service list", time.Time{}, map[string]any{"available_services": bootstrap.Services})
 	}
 	e.portal = portal
 	e.services = append([]eportal.Service(nil), bootstrap.Services...)
 	e.service = service
 	e.event(false, "authenticating", "authenticating", true, false, "submitting authentication request", time.Time{}, nil)
-	result, err := e.portalAPI.Login(ctx, bootstrap, e.cfg.Username, e.cfg.Password, e.cfg.PasswordMode, service)
+	result, err := e.portalAPI.Login(ctx, bootstrap, e.cfg.Username, e.cfg.Password, service)
 	if err != nil {
 		if errors.Is(err, eportal.ErrUnsupportedPasswordCharacters) {
-			return e.event(false, "interaction_required", "unsupported_password_characters", false, true, "this portal's legacy RSA routine cannot safely encode password characters above code point 255", time.Time{}, nil)
+			return e.event(false, "interaction_required", "unsupported_password_characters", true, true, "this portal's legacy RSA routine cannot safely encode password characters above code point 255", time.Time{}, nil)
 		}
 		if errors.Is(err, eportal.ErrUnsupportedPasswordLength) {
-			return e.event(false, "interaction_required", "unsupported_password_length", false, true, "this portal does not safely define encrypted raw passwords of 150 or more characters", time.Time{}, nil)
-		}
-		if errors.Is(err, eportal.ErrEncryptionUnavailable) {
-			return e.event(false, "interaction_required", "encryption_unavailable", false, true, "password_mode requires encryption but the current portal did not provide it", time.Time{}, nil)
+			return e.event(false, "interaction_required", "unsupported_password_length", true, true, "this portal does not safely define encrypted raw passwords of 150 or more characters", time.Time{}, nil)
 		}
 		return e.event(false, "authentication_failed", "login_request_failed", true, false, "authentication request failed", time.Time{}, nil)
 	}
 	if !result.Success {
-		if result.Code == "already_online" && e.cfg.KickOtherSessions && allowKick {
-			if result.UserIndex == "" {
-				return e.event(false, "interaction_required", "kick_unsupported", false, true, "portal reported another online session but did not supply a safe logout token", time.Time{}, nil)
-			}
-			if err := e.portalAPI.Logout(ctx, portal, result.UserIndex); err != nil {
-				return e.event(false, "authentication_failed", "kick_failed", true, false, "failed to close the server-identified online session", time.Time{}, nil)
-			}
-			if err := waitContext(ctx, e.cfg.RefreshWait); err != nil {
-				return e.event(false, "stopped", "cancelled", true, false, "operation cancelled", time.Time{}, nil)
-			}
-			return e.authenticateAfterRediscovery(ctx, false)
-		}
 		return e.event(false, "authentication_failed", result.Code, result.Retryable, result.InteractionRequired, result.Message, time.Time{}, nil)
 	}
 	e.session = eportal.Session{UserIndex: result.UserIndex, KeepaliveMinutes: result.KeepaliveMinutes}
-	e.credentialsVerified = true
 	if verify := e.verifyOnline(ctx); !verify.OK {
 		return verify
 	}
 	return e.event(true, "online", "authenticated", false, false, "authentication succeeded and internet access was verified", time.Time{}, nil)
 }
 
-func (e *Engine) authenticateAfterRediscovery(ctx context.Context, allowKick bool) Event {
-	for attempt := 0; attempt < 8; attempt++ {
-		outcome := e.discovery.Check(ctx)
-		if outcome.Status == discovery.CaptivePortal && outcome.Landing != nil {
-			return e.authenticate(ctx, outcome.Landing, allowKick)
-		}
-		if outcome.Status == discovery.Online {
-			return e.event(true, "online", "online", false, false, "internet access became available", time.Time{}, nil)
-		}
-		if err := waitContext(ctx, time.Second); err != nil {
-			break
-		}
-	}
-	return e.event(false, "authentication_failed", "portal_not_rediscovered", true, false, "supported portal did not reappear after logout", time.Time{}, nil)
-}
-
 func (e *Engine) verifyOnline(ctx context.Context) Event {
 	if e.portal != nil && e.session.UserIndex != "" {
-		for attempt := 0; attempt < 6; attempt++ {
+		for attempt := 0; attempt < 8; attempt++ {
 			info, err := e.portalAPI.GetOnlineInfo(ctx, e.portal, e.session.UserIndex)
 			if err == nil {
 				if info.KeepaliveMinutes > 0 {
@@ -209,45 +173,25 @@ func (e *Engine) verifyOnline(ctx context.Context) Event {
 					break
 				}
 			}
-			if err := waitContext(ctx, 2*time.Second); err != nil {
+			if err := waitContext(ctx, 500*time.Millisecond); err != nil {
 				break
 			}
 		}
 	}
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 6; attempt++ {
 		if outcome := e.discovery.Check(ctx); outcome.Status == discovery.Online {
 			return e.event(true, "online", "online_verified", false, false, "connectivity probes confirm the authenticated session", time.Time{}, nil)
 		}
-		if err := waitContext(ctx, 2*time.Second); err != nil {
+		if err := waitContext(ctx, 500*time.Millisecond); err != nil {
 			break
 		}
 	}
 	return e.event(false, "authentication_failed", "verification_failed", true, false, "portal accepted authentication but internet access was not verified", time.Time{}, nil)
 }
 
-func (e *Engine) Refresh(ctx context.Context) Event {
-	if e.portal == nil {
-		return e.event(false, "online", "refresh_context_unavailable", false, true, "scheduled refresh needs a previously discovered portal or portal_hint; current session was left untouched", time.Time{}, nil)
-	}
-	if e.session.UserIndex == "" {
-		if err := e.recoverSession(ctx); err != nil {
-			return e.event(false, "online", "refresh_session_unavailable", false, true, "could not safely recover the current session token; current session was left untouched", time.Time{}, nil)
-		}
-	}
-	if err := e.portalAPI.Logout(ctx, e.portal, e.session.UserIndex); err != nil {
-		return e.event(false, "online", "logout_failed", true, false, "scheduled refresh could not log out the current session", time.Time{}, nil)
-	}
-	e.session = eportal.Session{}
-	e.event(false, "refreshing", "logged_out_for_refresh", true, false, "current session logged out; waiting for captive portal", time.Time{}, nil)
-	if err := waitContext(ctx, e.cfg.RefreshWait); err != nil {
-		return e.event(false, "stopped", "cancelled", true, false, "operation cancelled after logout", time.Time{}, nil)
-	}
-	return e.authenticateAfterRediscovery(ctx, true)
-}
-
 func (e *Engine) Logout(ctx context.Context) Event {
 	if e.portal == nil {
-		return e.event(false, "interaction_required", "portal_context_unavailable", false, true, "logout needs a previously discovered portal or portal_hint", time.Time{}, nil)
+		return e.event(false, "interaction_required", "portal_context_unavailable", false, true, "logout needs a previously discovered portal", time.Time{}, nil)
 	}
 	if e.session.UserIndex == "" {
 		if err := e.recoverSession(ctx); err != nil {
@@ -277,9 +221,6 @@ func (e *Engine) recoverSession(ctx context.Context) error {
 }
 
 func (e *Engine) portalError(prefix string, err error) Event {
-	if errors.Is(err, eportal.ErrUntrustedPortal) {
-		return e.event(false, "portal_unsupported", "portal_untrusted", false, true, prefix+"; portal host is not trusted and credentials were not sent", time.Time{}, nil)
-	}
 	var transient *eportal.TransientError
 	if errors.As(err, &transient) {
 		return e.event(false, "authentication_failed", "portal_unreachable", true, false, prefix+"; portal is temporarily unreachable and credentials were not sent", time.Time{}, nil)

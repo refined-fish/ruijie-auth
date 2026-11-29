@@ -11,39 +11,6 @@ import (
 	"github.com/refined-fish/ruijie-auth/internal/discovery"
 )
 
-func TestNextScheduledAfter(t *testing.T) {
-	location := time.FixedZone("test", 8*60*60)
-	now := time.Date(2026, 7, 28, 3, 30, 0, 0, location)
-	next := nextScheduledAfter(now, []int{60, 240})
-	want := time.Date(2026, 7, 28, 4, 0, 0, 0, location)
-	if !next.Equal(want) {
-		t.Fatalf("want %s, got %s", want, next)
-	}
-
-	now = time.Date(2026, 7, 28, 23, 0, 0, 0, location)
-	next = nextScheduledAfter(now, []int{240})
-	want = time.Date(2026, 7, 29, 4, 0, 0, 0, location)
-	if !next.Equal(want) {
-		t.Fatalf("want next-day %s, got %s", want, next)
-	}
-}
-
-func TestScheduledRefreshRequiresVerifiedCredentialsByDefault(t *testing.T) {
-	engine := &Engine{cfg: config.Runtime{File: config.File{}}}
-	if engine.scheduledRefreshAllowed() {
-		t.Fatal("unverified credentials unexpectedly allowed scheduled refresh")
-	}
-	engine.credentialsVerified = true
-	if !engine.scheduledRefreshAllowed() {
-		t.Fatal("verified credentials should allow scheduled refresh")
-	}
-	engine.credentialsVerified = false
-	engine.cfg.AllowUnverifiedScheduledRefresh = true
-	if !engine.scheduledRefreshAllowed() {
-		t.Fatal("explicit high-risk override should allow scheduled refresh")
-	}
-}
-
 func TestFutureAfterUsesCurrentClock(t *testing.T) {
 	current := time.Date(2026, 7, 29, 0, 30, 5, 0, time.Local)
 	engine := &Engine{now: func() time.Time { return current }}
@@ -58,6 +25,43 @@ func TestWithJitterStaysWithinBounds(t *testing.T) {
 		actual := withJitter(base)
 		if actual < 8*time.Second || actual > 12*time.Second {
 			t.Fatalf("jitter out of bounds: %s", actual)
+		}
+	}
+}
+
+func TestNextBackoffCapsAtRetryLimit(t *testing.T) {
+	if got := nextBackoff(time.Minute, 3*time.Minute); got != 2*time.Minute {
+		t.Fatalf("want 2m, got %s", got)
+	}
+	if got := nextBackoff(2*time.Minute, 3*time.Minute); got != 3*time.Minute {
+		t.Fatalf("want 3m cap, got %s", got)
+	}
+}
+
+func TestServerRejectionClassification(t *testing.T) {
+	for _, code := range []string{
+		"credentials_rejected",
+		"service_rejected",
+		"captcha_required",
+		"already_online",
+		"login_failed",
+		"unsupported_password_characters",
+		"unsupported_password_length",
+	} {
+		if !isServerRejection(code) {
+			t.Fatalf("expected %q to be classified as server rejection", code)
+		}
+	}
+	for _, code := range []string{
+		"portal_unreachable",
+		"portal_unsupported",
+		"login_request_failed",
+		"verification_failed",
+		"network_unavailable",
+		"restricted_network",
+	} {
+		if isServerRejection(code) {
+			t.Fatalf("did not expect %q to be classified as server rejection", code)
 		}
 	}
 }
@@ -79,10 +83,9 @@ func (s *sequenceDiscovery) Check(context.Context) discovery.Outcome {
 	return s.outcomes[index]
 }
 
-func TestScheduledModeRecoversWhenNetworkBecomesAvailableAfterStartup(t *testing.T) {
+func TestGuardDaemonRecoversWhenNetworkBecomesAvailableAfterStartup(t *testing.T) {
 	cfg := config.Runtime{
 		File: config.File{
-			Mode:      "scheduled",
 			StateFile: filepath.Join(t.TempDir(), "state.json"),
 		},
 		ProbeEvery: 2 * time.Millisecond,
@@ -114,14 +117,14 @@ func TestScheduledModeRecoversWhenNetworkBecomesAvailableAfterStartup(t *testing
 		}
 	case <-time.After(time.Second):
 		cancel()
-		t.Fatal("scheduled daemon did not retry after startup network_unavailable")
+		t.Fatal("daemon did not retry after startup network_unavailable")
 	}
 
 	checker.mu.Lock()
 	calls := checker.calls
 	checker.mu.Unlock()
 	if calls < 2 {
-		t.Fatalf("scheduled daemon performed only %d discovery call(s); want startup plus recovery probe", calls)
+		t.Fatalf("daemon performed only %d discovery call(s); want startup plus recovery probe", calls)
 	}
 	if engine.lastState.Code != "stopped" || engine.lastState.LastSuccessAt == "" {
 		t.Fatalf("daemon never recorded a successful online recovery: %#v", engine.lastState)

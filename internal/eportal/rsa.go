@@ -11,7 +11,6 @@ import (
 var (
 	ErrUnsupportedPasswordCharacters = errors.New("portal RSA only safely supports password characters with code points up to 255")
 	ErrUnsupportedPasswordLength     = errors.New("portal RSA does not safely define raw passwords of 150 or more UTF-16 code units")
-	ErrEncryptionUnavailable         = errors.New("portal did not provide a usable encrypted password mode")
 )
 
 // rsaEncryptString reproduces the legacy RSAUtils.encryptedString routine

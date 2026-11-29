@@ -19,11 +19,10 @@ import (
 const maxResponseBody = 1 << 20
 
 type Client struct {
-	http         *http.Client
-	trustedHosts map[string]bool
+	http *http.Client
 }
 
-func NewClient(timeout time.Duration, trustedHosts []string) *Client {
+func NewClient(timeout time.Duration) *Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
@@ -31,10 +30,6 @@ func NewClient(timeout time.Duration, trustedHosts []string) *Client {
 		return dialer.DialContext(ctx, preferIPv4Network(network, addr), addr)
 	}
 	transport.ResponseHeaderTimeout = timeout
-	trusted := make(map[string]bool, len(trustedHosts))
-	for _, host := range trustedHosts {
-		trusted[strings.ToLower(host)] = true
-	}
 	return &Client{
 		http: &http.Client{
 			Transport: transport,
@@ -43,7 +38,6 @@ func NewClient(timeout time.Duration, trustedHosts []string) *Client {
 				return http.ErrUseLastResponse
 			},
 		},
-		trustedHosts: trusted,
 	}
 }
 
@@ -66,9 +60,6 @@ func (c *Client) Bootstrap(ctx context.Context, portal *Portal) (*Bootstrap, err
 	if portal.RawQuery == "" {
 		return nil, errors.New("portal network context is empty")
 	}
-	if err := c.checkTrusted(portal); err != nil {
-		return nil, err
-	}
 	page, err := c.pageInfo(ctx, portal)
 	if err != nil {
 		return nil, fmt.Errorf("pageInfo fingerprint failed: %w", err)
@@ -78,18 +69,6 @@ func (c *Client) Bootstrap(ctx context.Context, portal *Portal) (*Bootstrap, err
 		return nil, fmt.Errorf("getServices fingerprint failed: %w", err)
 	}
 	return &Bootstrap{Portal: portal, PageInfo: page, Services: services}, nil
-}
-
-func (c *Client) checkTrusted(portal *Portal) error {
-	if len(c.trustedHosts) == 0 {
-		return nil
-	}
-	host := strings.ToLower(portal.BaseURL.Host)
-	hostname := strings.ToLower(portal.BaseURL.Hostname())
-	if !c.trustedHosts[host] && !c.trustedHosts[hostname] {
-		return ErrUntrustedPortal
-	}
-	return nil
 }
 
 func (c *Client) pageInfo(ctx context.Context, portal *Portal) (PageInfo, error) {
@@ -213,22 +192,10 @@ func ResolveService(requested string, available []Service) (Service, error) {
 	return Service{}, errors.New("configured service is not offered by the current portal")
 }
 
-func (c *Client) Login(ctx context.Context, bootstrap *Bootstrap, username, password, passwordMode string, service Service) (AuthResult, error) {
+func (c *Client) Login(ctx context.Context, bootstrap *Bootstrap, username, password string, service Service) (AuthResult, error) {
 	page := bootstrap.PageInfo
 	passwordField := password
 	encrypt := page.PasswordEncrypt
-	switch passwordMode {
-	case "auto", "":
-	case "encrypted":
-		if !page.PasswordEncrypt {
-			return AuthResult{}, ErrEncryptionUnavailable
-		}
-		encrypt = true
-	case "plaintext":
-		encrypt = false
-	default:
-		return AuthResult{}, fmt.Errorf("unsupported password mode %q", passwordMode)
-	}
 	if encrypt {
 		if len([]rune(password)) >= 150 {
 			return AuthResult{}, ErrUnsupportedPasswordLength
@@ -288,16 +255,14 @@ func parseAuthResult(response []byte, username string) (AuthResult, error) {
 	case stringValue(raw["validCodeUrl"]) != "" || strings.Contains(lower, "验证码") || strings.Contains(lower, "captcha"):
 		auth.Code = "captcha_required"
 		auth.InteractionRequired = true
-		auth.Retryable = false
 	case strings.Contains(lower, "密码") || strings.Contains(lower, "口令") || strings.Contains(lower, "password"):
 		auth.Code = "credentials_rejected"
-		auth.Retryable = false
+		auth.InteractionRequired = true
 	case strings.Contains(lower, "在线") || strings.Contains(lower, "already online") || strings.Contains(lower, "重复登录"):
 		auth.Code = "already_online"
-		auth.Retryable = false
 	case strings.Contains(lower, "服务") || strings.Contains(lower, "运营商") || strings.Contains(lower, "service"):
 		auth.Code = "service_rejected"
-		auth.Retryable = false
+		auth.InteractionRequired = true
 	}
 	if auth.Message == "" {
 		auth.Message = "portal rejected authentication"
@@ -363,9 +328,6 @@ func (c *Client) Logout(ctx context.Context, portal *Portal, userIndex string) e
 }
 
 func (c *Client) RecoverSession(ctx context.Context, portal *Portal) (Session, error) {
-	if err := c.checkTrusted(portal); err != nil {
-		return Session{}, err
-	}
 	current, _ := url.Parse(portal.Endpoint("redirectortosuccess.jsp"))
 	for hop := 0; hop < 3; hop++ {
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, current.String(), nil)
@@ -437,13 +399,6 @@ func (c *Client) request(ctx context.Context, method, endpoint, form string, por
 			}
 			if strings.EqualFold(currentURL.Scheme, "https") && !strings.EqualFold(next.Scheme, "https") {
 				return nil, errors.New("portal API redirect downgraded HTTPS to HTTP")
-			}
-			if len(c.trustedHosts) > 0 {
-				nextHost := strings.ToLower(next.Host)
-				nextHostname := strings.ToLower(next.Hostname())
-				if !c.trustedHosts[nextHost] && !c.trustedHosts[nextHostname] {
-					return nil, ErrUntrustedPortal
-				}
 			}
 			if portal != nil {
 				portal.Origin = next.Scheme + "://" + next.Host

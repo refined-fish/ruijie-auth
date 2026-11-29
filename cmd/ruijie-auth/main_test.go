@@ -72,7 +72,7 @@ func TestMutatingCommandsKeepFullConfigValidation(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte(`{"schema_version":1}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, command := range []string{"once", "refresh", "logout", "validate-config"} {
+	for _, command := range []string{"once", "logout", "validate-config"} {
 		t.Run(command, func(t *testing.T) {
 			exitCode, event := captureRun(t, []string{command, "--config", configPath})
 			if exitCode != 2 || event.Code != "invalid_config" || !strings.Contains(event.Message, "username is required") {

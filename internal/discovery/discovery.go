@@ -89,13 +89,20 @@ func (d *Discoverer) Check(ctx context.Context) Outcome {
 		landing   *url.URL
 		err       error
 	}
+	needed := 2
+	if len(d.probes) < needed {
+		needed = len(d.probes)
+	}
+	probeCtx, cancelAll := context.WithCancel(ctx)
+	defer cancelAll()
+
 	results := make(chan probeResult, len(d.probes))
 	for _, probe := range d.probes {
 		probe := probe
 		go func() {
-			probeContext, cancel := context.WithTimeout(ctx, d.timeout)
+			perProbeCtx, cancel := context.WithTimeout(probeCtx, d.timeout)
 			defer cancel()
-			matched, responded, landing, err := d.checkProbe(probeContext, probe)
+			matched, responded, landing, err := d.checkProbe(perProbeCtx, probe)
 			results <- probeResult{matched: matched, responded: responded, landing: landing, err: err}
 		}()
 	}
@@ -118,20 +125,16 @@ func (d *Discoverer) Check(ctx context.Context) Outcome {
 		if probe.landing != nil && result.Landing == nil {
 			result.Status = CaptivePortal
 			result.Landing = probe.landing
+			cancelAll()
+			return result
+		}
+		if needed > 0 && result.OnlineMatches >= needed {
+			result.Status = Online
+			cancelAll()
+			return result
 		}
 	}
-	if result.Landing != nil {
-		return result
-	}
 
-	needed := 2
-	if len(d.probes) < needed {
-		needed = len(d.probes)
-	}
-	if result.OnlineMatches >= needed {
-		result.Status = Online
-		return result
-	}
 	result.Err = firstErr
 	if result.Responses == 0 {
 		result.Status = NetworkUnavailable
