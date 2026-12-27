@@ -76,6 +76,10 @@ func run(args []string) int {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	configPath := flags.String("config", "config.json", "JSON config path, or - for stdin")
+	var postAuthHookFlag *string
+	if command == "run" || command == "once" {
+		postAuthHookFlag = flags.String("post-auth-hook", "", "optional executable invoked without shell after authentication succeeds")
+	}
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return writeAndReturn(helpEvent(command))
@@ -84,6 +88,14 @@ func run(args []string) int {
 	}
 	if flags.NArg() != 0 {
 		return writeAndReturn(invalidCommandEvent("command received unexpected positional arguments"))
+	}
+	var postAuthHookPath string
+	if postAuthHookFlag != nil {
+		validatedHook, err := app.ValidatePostAuthHook(*postAuthHookFlag)
+		if err != nil {
+			return writeAndReturn(invalidCommandEvent("invalid post-auth hook: " + err.Error()))
+		}
+		postAuthHookPath = validatedHook
 	}
 	var cfg config.Runtime
 	var err error
@@ -107,10 +119,12 @@ func run(args []string) int {
 		engine := app.NewEngine(cfg, func(event app.Event) {
 			_ = app.WriteJSON(os.Stdout, event)
 		})
+		engine.SetPostAuthHook(app.ExecPostAuthHook(postAuthHookPath))
 		return engine.Run(ctx).ExitCode()
 	}
 
 	engine := app.NewEngine(cfg, nil)
+	engine.SetPostAuthHook(app.ExecPostAuthHook(postAuthHookPath))
 	var event app.Event
 	switch command {
 	case "once":
@@ -142,8 +156,8 @@ func invalidCommandEvent(message string) app.Event {
 
 func helpEvent(topic string) app.Event {
 	usage := map[string]string{
-		"run":             "ruijie-auth run --config FILE",
-		"once":            "ruijie-auth once --config FILE",
+		"run":             "ruijie-auth run --config FILE [--post-auth-hook FILE]",
+		"once":            "ruijie-auth once --config FILE [--post-auth-hook FILE]",
 		"logout":          "ruijie-auth logout --config FILE",
 		"discover":        "ruijie-auth discover --config FILE",
 		"services":        "ruijie-auth services --config FILE",

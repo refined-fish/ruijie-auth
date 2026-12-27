@@ -11,7 +11,8 @@
 /etc/ruijie-auth/credentials.json  # root:root 0600，只保存账号密码
 /var/run/ruijie-auth/config.json   # root:root 0600，tmpfs 中的完整运行配置
 /var/run/ruijie-auth/state.json    # root:root 0600，核心原子更新
-/usr/libexec/ruijie-auth-control   # 固定系统动作与 UCI-to-JSON 转换
+/usr/libexec/ruijie-auth-control   # 固定系统动作、接口刷新与 UCI-to-JSON 转换
+/usr/libexec/ruijie-auth-post-auth # 固定无参认证后钩子入口
 /usr/share/rpcd/ucode/luci.ruijie-auth # 固定白名单方法
 ```
 
@@ -21,7 +22,7 @@ UCI 只保存启用状态、模式、接入服务、时间和探测等非敏感�
 
 核心保持前台、响应 SIGTERM、配置从文件读取、JSON Lines 事件、脱敏状态原子写入。OpenWrt 系统集成由独立仓库负责，契约面向单纯的连续守护模型。
 
-- 使用 `procd_set_param command /usr/bin/ruijie-auth run --config /var/run/ruijie-auth/config.json`，并固定实例名为 `main`。
+- 使用 `procd_set_param command /usr/bin/ruijie-auth run --config /var/run/ruijie-auth/config.json --post-auth-hook /usr/libexec/ruijie-auth-post-auth`，并固定实例名为 `main`；钩子路径不进入 JSON 配置，也不经过 shell。
 - 设置 `respawn`、`stdout 1`、`stderr 1` 和配置文件监视。
 - 核心保持前台，不 fork、不写 PID 文件。
 - 配置变化先生成候选完整 JSON 并执行核心 `validate-config`；成功后才替换运行配置并执行 `reload_service`/restart，无效候选不得停止旧进程。

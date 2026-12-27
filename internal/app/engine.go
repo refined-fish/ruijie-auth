@@ -24,6 +24,7 @@ type Engine struct {
 	services  []eportal.Service
 	lastState state.Snapshot
 	sink      func(Event)
+	postAuth  func(context.Context) error
 	now       func() time.Time
 }
 
@@ -49,6 +50,10 @@ func NewEngine(cfg config.Runtime, sink func(Event)) *Engine {
 		}
 	}
 	return engine
+}
+
+func (e *Engine) SetPostAuthHook(hook func(context.Context) error) {
+	e.postAuth = hook
 }
 
 func (e *Engine) Validate() Event {
@@ -155,7 +160,27 @@ func (e *Engine) authenticate(ctx context.Context, landingURL fmt.Stringer) Even
 	if verify := e.verifyOnline(ctx); !verify.OK {
 		return verify
 	}
-	return e.event(true, "online", "authenticated", false, false, "authentication succeeded and internet access was verified", time.Time{}, nil)
+	authenticated := e.event(true, "online", "authenticated", false, false, "authentication succeeded and internet access was verified", time.Time{}, nil)
+	e.runPostAuth(ctx)
+	return authenticated
+}
+
+func (e *Engine) runPostAuth(ctx context.Context) {
+	if e.postAuth == nil || ctx.Err() != nil {
+		return
+	}
+	hookCtx, cancel := context.WithTimeout(ctx, defaultPostAuthTimeout)
+	defer cancel()
+	if err := e.postAuth(hookCtx); err != nil && e.sink != nil {
+		e.sink(Event{
+			SchemaVersion: OutputSchemaVersion,
+			OK:            false,
+			State:         "online",
+			Code:          "post_auth_hook_failed",
+			Message:       "authentication succeeded, but the post-authentication hook returned an error",
+			UpdatedAt:     e.now().UTC(),
+		})
+	}
 }
 
 func (e *Engine) verifyOnline(ctx context.Context) Event {

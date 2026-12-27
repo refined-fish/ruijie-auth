@@ -158,8 +158,8 @@ Linux 命令相同，只需换成对应二进制路径。守护程序保持前�
 ## 命令与退出码
 
 ```text
-ruijie-auth run             --config FILE
-ruijie-auth once            --config FILE
+ruijie-auth run             --config FILE [--post-auth-hook FILE]
+ruijie-auth once            --config FILE [--post-auth-hook FILE]
 ruijie-auth logout          --config FILE
 ruijie-auth discover        --config FILE
 ruijie-auth services        --config FILE
@@ -169,7 +169,7 @@ ruijie-auth version
 ruijie-auth help [COMMAND]
 ```
 
-`--config -` 可从标准输入读取完整 JSON。`discover` 和 `services` 允许不填 `username`、`password` 和 `service`。
+`--config -` 可从标准输入读取完整 JSON。`discover` 和 `services` 允许不填 `username`、`password` 和 `service`。`--post-auth-hook` 供系统服务管理器（如 OpenWrt `procd`）指定固定的无参数可执行文件路径，仅在刚通过门户完成认证上线时由进程直接调用（不经 shell，也不写入 `config.json`）。
 
 | 命令 | 具体行为 | 是否需要完整账号配置 |
 |---|---|---:|

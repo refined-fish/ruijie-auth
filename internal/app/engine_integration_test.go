@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -354,5 +355,119 @@ func TestDaemonDelaysAndRecoversAfterServerRejectionWithoutHalting(t *testing.T)
 	}
 	if !online.Load() || loginCalls.Load() != 3 {
 		t.Fatalf("expected recovery on 3rd attempt after backoff, online=%v loginCalls=%d", online.Load(), loginCalls.Load())
+	}
+}
+
+func TestPostAuthHookRunsOnlyOnFreshAuthenticationAndPreservesOnlineStateOnError(t *testing.T) {
+	const rawQuery = "wlanuserip=opaque&mac=0123456789abcdef0123456789abcdef&nasip=n"
+	var online atomic.Bool
+	var allowLogin atomic.Bool
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/probe1", "/probe2":
+			if online.Load() {
+				writer.WriteHeader(http.StatusNoContent)
+				return
+			}
+			fmt.Fprintf(writer, `<script>location.href='%s/eportal/index.jsp?%s'</script>`, server.URL, rawQuery)
+		case "/eportal/index.jsp":
+			fmt.Fprint(writer, `<html></html>`)
+		case "/eportal/InterFace.do":
+			switch request.URL.Query().Get("method") {
+			case "pageInfo":
+				fmt.Fprint(writer, `{"passwordEncrypt":"false"}`)
+			case "getServices":
+				fmt.Fprint(writer, `{"serviceJson":"[{\"serviceName\":\"default-access\",\"serviceShowName\":\"默认接入服务\",\"serviceDefault\":\"true\"}]"}`)
+			case "login":
+				if !allowLogin.Load() {
+					fmt.Fprint(writer, `{"result":"fail","message":"密码错误"}`)
+					return
+				}
+				online.Store(true)
+				fmt.Fprint(writer, `{"result":"success","userIndex":"session-token","keepaliveInterval":"0"}`)
+			case "getOnlineUserInfo":
+				fmt.Fprint(writer, `{"result":"success","keepaliveInterval":"0"}`)
+			default:
+				http.NotFound(writer, request)
+			}
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	data, _ := json.Marshal(map[string]any{
+		"schema_version":    1,
+		"username":          "student",
+		"password":          "secret",
+		"service":           "默认接入服务",
+		"probe_interval":    "10ms",
+		"failure_threshold": 1,
+		"request_timeout":   "1s",
+		"retry_initial":     "20ms",
+		"retry_max":         "40ms",
+		"state_file":        statePath,
+		"probes": []config.Probe{
+			{URL: server.URL + "/probe1", Status: http.StatusNoContent},
+			{URL: server.URL + "/probe2", Status: http.StatusNoContent},
+		},
+	})
+	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hookCalls atomic.Int32
+	var hookShouldFail atomic.Bool
+	var sawHookFailureEvent atomic.Bool
+	engine := NewEngine(cfg, func(event Event) {
+		if event.Code == "post_auth_hook_failed" {
+			sawHookFailureEvent.Store(true)
+		}
+	})
+	engine.SetPostAuthHook(func(context.Context) error {
+		hookCalls.Add(1)
+		if hookShouldFail.Load() {
+			return errors.New("simulated hook failure")
+		}
+		return nil
+	})
+
+	// 1. Already online: EnsureOnline must NOT trigger post-auth hook.
+	online.Store(true)
+	if event := engine.EnsureOnline(context.Background()); !event.OK || event.Code != "online" {
+		t.Fatalf("expected online event, got %#v", event)
+	}
+	if hookCalls.Load() != 0 {
+		t.Fatalf("expected 0 hook calls when already online, got %d", hookCalls.Load())
+	}
+
+	// 2. Authentication fails: must NOT trigger post-auth hook.
+	online.Store(false)
+	allowLogin.Store(false)
+	if event := engine.EnsureOnline(context.Background()); event.OK || event.Code != "credentials_rejected" {
+		t.Fatalf("expected credentials_rejected, got %#v", event)
+	}
+	if hookCalls.Load() != 0 {
+		t.Fatalf("expected 0 hook calls when authentication failed, got %d", hookCalls.Load())
+	}
+
+	// 3. Fresh authentication succeeds even if hook fails, and state remains online/authenticated.
+	allowLogin.Store(true)
+	hookShouldFail.Store(true)
+	if event := engine.EnsureOnline(context.Background()); !event.OK || event.Code != "authenticated" {
+		t.Fatalf("expected authenticated despite hook failure, got %#v", event)
+	}
+	if hookCalls.Load() != 1 || !sawHookFailureEvent.Load() {
+		t.Fatalf("expected 1 hook call and post_auth_hook_failed sink event, calls=%d sawFail=%v", hookCalls.Load(), sawHookFailureEvent.Load())
+	}
+	if status := ReadStatus(statePath); !status.OK || status.State != "online" || status.Code != "authenticated" {
+		t.Fatalf("hook error must not overwrite authenticated state file, got %#v", status)
 	}
 }
